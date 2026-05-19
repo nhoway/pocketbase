@@ -50,7 +50,9 @@ Retry:
 		errStr := err.Error()
 		// we are checking the error against the plain error texts since the codes could vary between drivers
 		if strings.Contains(errStr, "database is locked") ||
-			strings.Contains(errStr, "table is locked") {
+			strings.Contains(errStr, "table is locked") ||
+			strings.Contains(errStr, "not leader") ||
+			strings.Contains(errStr, "leadership lost") {
 			// wait and retry
 			time.Sleep(getDefaultRetryInterval(attempt))
 			attempt++

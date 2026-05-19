@@ -15,7 +15,6 @@ import (
 	"github.com/pocketbase/pocketbase/tools/archive"
 	"github.com/pocketbase/pocketbase/tools/filesystem"
 	"github.com/pocketbase/pocketbase/tools/inflector"
-	"github.com/pocketbase/pocketbase/tools/osutils"
 	"github.com/pocketbase/pocketbase/tools/security"
 )
 
@@ -75,23 +74,10 @@ func (app *BaseApp) CreateBackup(ctx context.Context, name string) error {
 			return fmt.Errorf("failed to create a temp dir: %w", err)
 		}
 
-		// archive pb_data in a temp directory, excluding the "backups" and the temp dirs
-		//
-		// run in transaction to temporary block other writes (transactions uses the NonconcurrentDB connection)
-		// ---
+		// create the database snapshot in a temp file
 		tempPath := filepath.Join(localTempDir, "pb_backup_"+security.PseudorandomString(6))
-		createErr := e.App.RunInTransaction(func(txApp App) error {
-			return txApp.AuxRunInTransaction(func(txApp App) error {
-				// run manual checkpoint and truncate the WAL files
-				// (errors are ignored because it is not that important and the PRAGMA may not be supported by the used driver)
-				txApp.DB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
-				txApp.AuxDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
-
-				return archive.Create(txApp.DataDir(), tempPath, e.Exclude...)
-			})
-		})
-		if createErr != nil {
-			return createErr
+		if err := app.dataBackend.Backup(e.App, tempPath, e.Exclude); err != nil {
+			return err
 		}
 		defer os.Remove(tempPath)
 
@@ -242,57 +228,20 @@ func (app *BaseApp) RestoreBackup(ctx context.Context, name string) error {
 			}
 		}
 
-		// ensure that at least a database file exists
-		extractedDB := filepath.Join(extractedDataDir, "data.db")
-		if _, err := os.Stat(extractedDB); err != nil {
-			return fmt.Errorf("data.db file is missing or invalid: %w", err)
-		}
-
 		oldTempDataDir := filepath.Join(localTempDir, "old_pb_data_"+security.PseudorandomString(8))
 
-		replaceErr := e.App.RunInTransaction(func(txApp App) error {
-			return txApp.AuxRunInTransaction(func(txApp App) error {
-				// move the current pb_data content to a special temp location
-				// that will hold the old data between dirs replace
-				// (the temp dir will be automatically removed on the next app start)
-				if err := osutils.MoveDirContent(txApp.DataDir(), oldTempDataDir, e.Exclude...); err != nil {
-					return fmt.Errorf("failed to move the current pb_data content to a temp location: %w", err)
-				}
-
-				// move the extracted archive content to the app's pb_data
-				if err := osutils.MoveDirContent(extractedDataDir, txApp.DataDir(), e.Exclude...); err != nil {
-					return fmt.Errorf("failed to move the extracted archive content to pb_data: %w", err)
-				}
-
-				return nil
-			})
-		})
-		if replaceErr != nil {
-			return replaceErr
-		}
-
-		revertDataDirChanges := func() error {
-			return e.App.RunInTransaction(func(txApp App) error {
-				return txApp.AuxRunInTransaction(func(txApp App) error {
-					if err := osutils.MoveDirContent(txApp.DataDir(), extractedDataDir, e.Exclude...); err != nil {
-						return fmt.Errorf("failed to revert the extracted dir change: %w", err)
-					}
-
-					if err := osutils.MoveDirContent(oldTempDataDir, txApp.DataDir(), e.Exclude...); err != nil {
-						return fmt.Errorf("failed to revert old pb_data dir change: %w", err)
-					}
-
-					return nil
-				})
-			})
+		revert, err := app.dataBackend.Restore(e.App, extractedDataDir, oldTempDataDir, e.Exclude)
+		if err != nil {
+			return err
 		}
 
 		// restart the app
 		if err := e.App.Restart(); err != nil {
-			if revertErr := revertDataDirChanges(); revertErr != nil {
-				panic(revertErr)
+			if revert != nil {
+				if revertErr := revert(); revertErr != nil {
+					panic(revertErr)
+				}
 			}
-
 			return fmt.Errorf("failed to restart the app process: %w", err)
 		}
 

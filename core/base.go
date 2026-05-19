@@ -66,6 +66,16 @@ type BaseAppConfig struct {
 	AuxMaxOpenConns  int
 	AuxMaxIdleConns  int
 	IsDev            bool
+
+	// DQLiteDataNodes, when non-empty, connects data.db to an external dqlite
+	// cluster instead of a local SQLite file. Format: ["host1:port", "host2:port", ...].
+	// If empty, falls back to DBConnect (local SQLite).
+	DQLiteDataNodes []string
+
+	// DQLiteAuxNodes, when non-empty, connects auxiliary.db to an external dqlite
+	// cluster. May point to the same cluster as DQLiteDataNodes.
+	// If empty, falls back to local SQLite regardless of DQLiteDataNodes.
+	DQLiteAuxNodes []string
 }
 
 // ensures that the BaseApp implements the App interface.
@@ -84,6 +94,8 @@ type BaseApp struct {
 	nonconcurrentDB     dbx.Builder
 	auxConcurrentDB     dbx.Builder
 	auxNonconcurrentDB  dbx.Builder
+	dataBackend         DBBackend
+	auxBackend          DBBackend
 
 	// app event hooks
 	onBootstrap     *hook.Hook[*BootstrapEvent]
@@ -208,6 +220,20 @@ func NewBaseApp(config BaseAppConfig) *BaseApp {
 	// apply config defaults
 	if app.config.DBConnect == nil {
 		app.config.DBConnect = DefaultDBConnect
+	}
+
+	// Select database backends based on configuration.
+	// dqlite backends connect to external clusters; SQLite backends use local files.
+	if len(config.DQLiteDataNodes) > 0 {
+		app.dataBackend = newDQLiteBackend(config.DQLiteDataNodes, "pocketbase_dqlite_data")
+		app.config.DBConnect = app.dataBackend.Connect
+	} else {
+		app.dataBackend = newSQLiteBackend(app.config.DBConnect)
+	}
+	if len(config.DQLiteAuxNodes) > 0 {
+		app.auxBackend = newDQLiteBackend(config.DQLiteAuxNodes, "pocketbase_dqlite_aux")
+	} else {
+		app.auxBackend = newSQLiteBackend(app.config.DBConnect)
 	}
 	if app.config.DataMaxOpenConns <= 0 {
 		app.config.DataMaxOpenConns = DefaultDataMaxOpenConns
@@ -1237,7 +1263,7 @@ func (app *BaseApp) initAuxDB() error {
 	// (see https://github.com/pocketbase/pocketbase/issues/5607)
 	dbPath := filepath.Join(app.DataDir(), "auxiliary.db")
 
-	concurrentDB, err := app.config.DBConnect(dbPath)
+	concurrentDB, err := app.auxBackend.Connect(dbPath)
 	if err != nil {
 		return err
 	}
@@ -1245,7 +1271,7 @@ func (app *BaseApp) initAuxDB() error {
 	concurrentDB.DB().SetMaxIdleConns(app.config.AuxMaxIdleConns)
 	concurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
 
-	nonconcurrentDB, err := app.config.DBConnect(dbPath)
+	nonconcurrentDB, err := app.auxBackend.Connect(dbPath)
 	if err != nil {
 		return err
 	}
@@ -1358,19 +1384,16 @@ func (app *BaseApp) registerBaseHooks() {
 	})
 
 	app.Cron().Add("__pbDBOptimize__", "0 0 * * *", func() {
-		_, execErr := app.NonconcurrentDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
-		if execErr != nil {
-			app.Logger().Warn("Failed to run periodic PRAGMA wal_checkpoint for the main DB", slog.String("error", execErr.Error()))
+		if execErr := app.dataBackend.Checkpoint(app.NonconcurrentDB()); execErr != nil {
+			app.Logger().Warn("Failed to run periodic wal_checkpoint for the main DB", slog.String("error", execErr.Error()))
 		}
 
-		_, execErr = app.AuxNonconcurrentDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
-		if execErr != nil {
-			app.Logger().Warn("Failed to run periodic PRAGMA wal_checkpoint for the auxiliary DB", slog.String("error", execErr.Error()))
+		if execErr := app.auxBackend.Checkpoint(app.AuxNonconcurrentDB()); execErr != nil {
+			app.Logger().Warn("Failed to run periodic wal_checkpoint for the auxiliary DB", slog.String("error", execErr.Error()))
 		}
 
-		_, execErr = app.NonconcurrentDB().NewQuery("PRAGMA optimize").Execute()
-		if execErr != nil {
-			app.Logger().Warn("Failed to run periodic PRAGMA optimize", slog.String("error", execErr.Error()))
+		if execErr := app.dataBackend.Optimize(app.NonconcurrentDB()); execErr != nil {
+			app.Logger().Warn("Failed to run periodic optimize for the main DB", slog.String("error", execErr.Error()))
 		}
 	})
 

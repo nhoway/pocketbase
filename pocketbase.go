@@ -38,6 +38,8 @@ type PocketBase struct {
 	encryptionEnvFlag string
 	queryTimeout      int
 	hideStartBanner   bool
+	dqliteDataNodes   []string
+	dqliteAuxNodes    []string
 
 	// RootCmd is the main console command
 	RootCmd *cobra.Command
@@ -60,6 +62,13 @@ type Config struct {
 	AuxMaxOpenConns  int                // default to core.DefaultAuxMaxOpenConns
 	AuxMaxIdleConns  int                // default to core.DefaultAuxMaxIdleConns
 	DBConnect        core.DBConnectFunc // default to core.dbConnect
+
+	// Optional dqlite cluster configuration.
+	// When set, the corresponding database will connect to the external cluster
+	// instead of using a local SQLite file. Can also be set via environment
+	// variables DQLITE_DATA_NODES and DQLITE_AUX_NODES (comma-separated).
+	DQLiteDataNodes []string
+	DQLiteAuxNodes  []string
 }
 
 // New creates a new PocketBase instance with the default configuration.
@@ -115,6 +124,8 @@ func NewWithConfig(config Config) *PocketBase {
 		dataDirFlag:       config.DefaultDataDir,
 		encryptionEnvFlag: config.DefaultEncryptionEnv,
 		hideStartBanner:   config.HideStartBanner,
+		dqliteDataNodes:   config.DQLiteDataNodes,
+		dqliteAuxNodes:    config.DQLiteAuxNodes,
 	}
 
 	// replace with a colored stderr writer
@@ -135,6 +146,8 @@ func NewWithConfig(config Config) *PocketBase {
 		AuxMaxOpenConns:  config.AuxMaxOpenConns,
 		AuxMaxIdleConns:  config.AuxMaxIdleConns,
 		DBConnect:        config.DBConnect,
+		DQLiteDataNodes:  pb.dqliteDataNodes,
+		DQLiteAuxNodes:   pb.dqliteAuxNodes,
 	})
 
 	// hide the default help command (allow only `--help` flag)
@@ -245,6 +258,20 @@ func (pb *PocketBase) eagerParseFlags(config *Config) error {
 		"the default SELECT queries timeout in seconds",
 	)
 
+	pb.RootCmd.PersistentFlags().StringSliceVar(
+		&pb.dqliteDataNodes,
+		"dqliteDataNodes",
+		splitEnvList("DQLITE_DATA_NODES"),
+		"comma-separated list of dqlite cluster nodes for data.db\n(e.g. host1:9001,host2:9001,host3:9001; env: DQLITE_DATA_NODES)\nwhen set, data.db connects to the cluster instead of a local SQLite file",
+	)
+
+	pb.RootCmd.PersistentFlags().StringSliceVar(
+		&pb.dqliteAuxNodes,
+		"dqliteAuxNodes",
+		splitEnvList("DQLITE_AUX_NODES"),
+		"comma-separated list of dqlite cluster nodes for auxiliary.db\n(env: DQLITE_AUX_NODES)\ndefaults to local SQLite if not set",
+	)
+
 	return pb.RootCmd.ParseFlags(os.Args[1:])
 }
 
@@ -289,6 +316,15 @@ func (pb *PocketBase) skipBootstrap() bool {
 	}
 
 	return false
+}
+
+// splitEnvList reads a comma-separated environment variable and returns the
+// individual values, or nil if the variable is unset or empty.
+func splitEnvList(envName string) []string {
+	if v := os.Getenv(envName); v != "" {
+		return strings.Split(v, ",")
+	}
+	return nil
 }
 
 // inspectRuntime tries to find the base executable directory and how it was run.
